@@ -1,24 +1,96 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
+using Microsoft.Kiota.Abstractions;
 using Soenneker.Cloudflare.OpenApiClient;
 using Soenneker.Cloudflare.OpenApiClient.Models;
 using Soenneker.Cloudflare.OpenApiClient.Zones;
+using Soenneker.Cloudflare.OpenApiClient.Zones.Item;
 using Soenneker.Cloudflare.Utils.Client.Abstract;
 using Soenneker.Cloudflare.Zones.Abstract;
-using System;
-using System.Threading.Tasks;
-using System.Threading;
-using System.Collections.Generic;
-using System.Linq;
-using Microsoft.Kiota.Abstractions;
-using Soenneker.Extensions.ValueTask;
-using Soenneker.Cloudflare.OpenApiClient.Zones.Item;
 using Soenneker.Extensions.Task;
+using Soenneker.Extensions.ValueTask;
 
 namespace Soenneker.Cloudflare.Zones;
 
 /// <inheritdoc cref="ICloudflareZonesUtil" />
 public sealed class CloudflareZonesUtil : ICloudflareZonesUtil
 {
+    private static readonly Action<ILogger, string?, Exception?> _logAdd =
+        LoggerMessage.Define<string?>(LogLevel.Information, default, "Adding site {DomainName} to Cloudflare");
+
+    private static readonly Action<ILogger, string?, string?, Exception?> _logAddSucceeded =
+        LoggerMessage.Define<string?, string?>(LogLevel.Information, default, "Successfully added site {DomainName} with zone ID {ZoneId}");
+
+    private static readonly Action<ILogger, string?, string?, Exception?> _logAddFailed =
+        LoggerMessage.Define<string?, string?>(LogLevel.Error, default, "Cloudflare API error adding site {DomainName}. Request details: AccountId={AccountId}");
+
+    private static readonly Action<ILogger, string?, Exception?> _logAddException =
+        LoggerMessage.Define<string?>(LogLevel.Error, default, "Error adding site {DomainName} to Cloudflare");
+
+    private static readonly Action<ILogger, string?, Exception?> _logExists =
+        LoggerMessage.Define<string?>(LogLevel.Information, default, "Checking if site {DomainName} exists in Cloudflare");
+
+    private static readonly Action<ILogger, string?, string?, Exception?> _logExistsResult =
+        LoggerMessage.Define<string?, string?>(LogLevel.Information, default, "Site {DomainName} {Exists} in Cloudflare");
+
+    private static readonly Action<ILogger, string?, Exception?> _logExistsFailed =
+        LoggerMessage.Define<string?>(LogLevel.Error, default, "Cloudflare API error checking site existence for {DomainName}");
+
+    private static readonly Action<ILogger, string?, Exception?> _logExistsException =
+        LoggerMessage.Define<string?>(LogLevel.Error, default, "Error checking if site {DomainName} exists in Cloudflare");
+
+    private static readonly Action<ILogger, string?, Exception?> _logGetIdCore =
+        LoggerMessage.Define<string?>(LogLevel.Information, default, "Getting zone ID for domain {DomainName}");
+
+    private static readonly Action<ILogger, string?, Exception?> _logGetIdCoreWarning =
+        LoggerMessage.Define<string?>(LogLevel.Warning, default, "No matching zone found for domain {DomainName}");
+
+    private static readonly Action<ILogger, string?, string?, Exception?> _logGetIdCoreSucceeded =
+        LoggerMessage.Define<string?, string?>(LogLevel.Information, default, "Successfully retrieved zone ID {ZoneId} for domain {DomainName}");
+
+    private static readonly Action<ILogger, string?, Exception?> _logRemove =
+        LoggerMessage.Define<string?>(LogLevel.Information, default, "Removing site {DomainName} from Cloudflare");
+
+    private static readonly Action<ILogger, string?, Exception?> _logRemoveWarning =
+        LoggerMessage.Define<string?>(LogLevel.Warning, default, "Site {DomainName} not found in Cloudflare");
+
+    private static readonly Action<ILogger, string?, Exception?> _logRemoveSucceeded =
+        LoggerMessage.Define<string?>(LogLevel.Information, default, "Successfully removed site {DomainName}");
+
+    private static readonly Action<ILogger, string?, Exception?> _logRemoveFailed =
+        LoggerMessage.Define<string?>(LogLevel.Error, default, "Cloudflare API error removing site {DomainName}");
+
+    private static readonly Action<ILogger, string?, Exception?> _logRemoveException =
+        LoggerMessage.Define<string?>(LogLevel.Error, default, "Error removing site {DomainName} from Cloudflare");
+
+    private static readonly Action<ILogger, string?, Exception?> _logGetCore =
+        LoggerMessage.Define<string?>(LogLevel.Information, default, "Getting zone details for domain {DomainName}");
+
+    private static readonly Action<ILogger, string?, string?, Exception?> _logGetCoreSucceeded =
+        LoggerMessage.Define<string?, string?>(LogLevel.Information, default, "Successfully retrieved zone details for domain {DomainName} with ID {ZoneId}");
+
+    private static readonly Action<ILogger, string?, Exception?> _logGetCoreFailed =
+        LoggerMessage.Define<string?>(LogLevel.Error, default, "Cloudflare API error getting zone details for {DomainName}");
+
+    private static readonly Action<ILogger, string?, Exception?> _logGetCoreException =
+        LoggerMessage.Define<string?>(LogLevel.Error, default, "Error getting zone details for domain {DomainName}");
+
+    private static readonly Action<ILogger, string?, Exception?> _logGetNameservers =
+        LoggerMessage.Define<string?>(LogLevel.Information, default, "Getting nameservers for domain {DomainName}");
+
+    private static readonly Action<ILogger, int, string?, string?, Exception?> _logGetNameserversSucceeded =
+        LoggerMessage.Define<int, string?, string?>(LogLevel.Information, default, "Successfully retrieved {Count} nameservers for domain {DomainName}: {Nameservers}");
+
+    private static readonly Action<ILogger, string?, Exception?> _logGetNameserversFailed =
+        LoggerMessage.Define<string?>(LogLevel.Error, default, "Cloudflare API error getting nameservers for {DomainName}");
+
+    private static readonly Action<ILogger, string?, Exception?> _logGetNameserversException =
+        LoggerMessage.Define<string?>(LogLevel.Error, default, "Error getting nameservers for domain {DomainName}");
+
     private readonly ILogger<CloudflareZonesUtil> _logger;
     private readonly ICloudflareClientUtil _clientUtil;
 
@@ -37,10 +109,10 @@ public sealed class CloudflareZonesUtil : ICloudflareZonesUtil
             throw new ArgumentException("Account ID cannot be empty", nameof(accountId));
 
         // Validate domain name format
-        if (!Uri.CheckHostName(domainName).Equals(UriHostNameType.Dns))
+        if (Uri.CheckHostName(domainName) != UriHostNameType.Dns)
             throw new ArgumentException("Invalid domain name format", nameof(domainName));
 
-        _logger.LogInformation("Adding site {DomainName} to Cloudflare", domainName);
+        _logAdd(_logger, domainName, null);
 
         try
         {
@@ -75,17 +147,17 @@ public sealed class CloudflareZonesUtil : ICloudflareZonesUtil
                 throw new CloudflareApiException("Failed to add site - no zone ID in response", domainName);
             }
 
-            _logger.LogInformation("Successfully added site {DomainName} with zone ID {ZoneId}", domainName, response.Result.Id);
+            _logAddSucceeded(_logger, domainName, response.Result.Id, null);
             return response.Result.Id;
         }
         catch (ZonesApiResponseCommonFailure failure)
         {
-            _logger.LogError(failure, "Cloudflare API error adding site {DomainName}. Request details: AccountId={AccountId}", domainName, accountId);
+            _logAddFailed(_logger, domainName, accountId, failure);
             throw new CloudflareApiException($"Failed to add site {domainName}: {failure.Message}", domainName, failure);
         }
         catch (Exception ex) when (ex is not CloudflareApiException and not OperationCanceledException)
         {
-            _logger.LogError(ex, "Error adding site {DomainName} to Cloudflare", domainName);
+            _logAddException(_logger, domainName, ex);
             throw new CloudflareApiException($"Error adding site {domainName} to Cloudflare", domainName, ex);
         }
     }
@@ -96,10 +168,10 @@ public sealed class CloudflareZonesUtil : ICloudflareZonesUtil
             throw new ArgumentException("Domain name cannot be empty", nameof(domainName));
 
         // Validate domain name format
-        if (!Uri.CheckHostName(domainName).Equals(UriHostNameType.Dns))
+        if (Uri.CheckHostName(domainName) != UriHostNameType.Dns)
             throw new ArgumentException("Invalid domain name format", nameof(domainName));
 
-        _logger.LogInformation("Checking if site {DomainName} exists in Cloudflare", domainName);
+        _logExists(_logger, domainName, null);
 
         try
         {
@@ -126,17 +198,17 @@ public sealed class CloudflareZonesUtil : ICloudflareZonesUtil
 
             bool exists = response.Result is { Count: > 0 };
             
-            _logger.LogInformation("Site {DomainName} {Exists} in Cloudflare", domainName, exists ? "exists" : "does not exist");
+            _logExistsResult(_logger, domainName, exists ? "exists" : "does not exist", null);
             return exists;
         }
         catch (ZonesApiResponseCommonFailure failure)
         {
-            _logger.LogError(failure, "Cloudflare API error checking site existence for {DomainName}", domainName);
+            _logExistsFailed(_logger, domainName, failure);
             throw new CloudflareApiException($"Failed to check site existence for {domainName}: {failure.Message}", domainName, failure);
         }
         catch (Exception ex) when (ex is not CloudflareApiException and not OperationCanceledException)
         {
-            _logger.LogError(ex, "Error checking if site {DomainName} exists in Cloudflare", domainName);
+            _logExistsException(_logger, domainName, ex);
             throw new CloudflareApiException($"Error checking if site {domainName} exists in Cloudflare", domainName, ex);
         }
     }
@@ -156,10 +228,10 @@ public sealed class CloudflareZonesUtil : ICloudflareZonesUtil
             throw new ArgumentException("Domain name cannot be empty", nameof(domainName));
 
         // Validate domain name format
-        if (!Uri.CheckHostName(domainName).Equals(UriHostNameType.Dns))
+        if (Uri.CheckHostName(domainName) != UriHostNameType.Dns)
             throw new ArgumentException("Invalid domain name format", nameof(domainName));
 
-        _logger.LogInformation("Getting zone ID for domain {DomainName}", domainName);
+        _logGetIdCore(_logger, domainName, null);
 
         try
         {
@@ -169,16 +241,16 @@ public sealed class CloudflareZonesUtil : ICloudflareZonesUtil
 
             if (zone?.Id == null)
             {
-                _logger.LogWarning("No matching zone found for domain {DomainName}", domainName);
+                _logGetIdCoreWarning(_logger, domainName, null);
                 return null;
             }
 
-            _logger.LogInformation("Successfully retrieved zone ID {ZoneId} for domain {DomainName}", zone.Id, domainName);
+            _logGetIdCoreSucceeded(_logger, zone.Id, domainName, null);
             return zone.Id;
         }
         catch (CloudflareZoneNotFoundException)
         {
-            _logger.LogWarning("No matching zone found for domain {DomainName}", domainName);
+            _logGetIdCoreWarning(_logger, domainName, null);
             return null;
         }
     }
@@ -189,23 +261,23 @@ public sealed class CloudflareZonesUtil : ICloudflareZonesUtil
             throw new ArgumentException("Domain name cannot be empty", nameof(domainName));
 
         // Validate domain name format
-        if (!Uri.CheckHostName(domainName).Equals(UriHostNameType.Dns))
+        if (Uri.CheckHostName(domainName) != UriHostNameType.Dns)
             throw new ArgumentException("Invalid domain name format", nameof(domainName));
 
-        _logger.LogInformation("Removing site {DomainName} from Cloudflare", domainName);
+        _logRemove(_logger, domainName, null);
 
         try
         {
-            CloudflareOpenApiClient client = await _clientUtil.Get(cancellationToken).NoSync();
+            IRequestAdapter adapter = await _clientUtil.GetRequestAdapter(cancellationToken).NoSync();
 
             string? zoneId = await GetId(domainName, cancellationToken);
             if (zoneId == null)
             {
-                _logger.LogWarning("Site {DomainName} not found in Cloudflare", domainName);
+                _logRemoveWarning(_logger, domainName, null);
                 return false;
             }
 
-            ZonesApiResponseSingleId? response = await client.Zones[zoneId].DeleteAsync(cancellationToken: cancellationToken).NoSync();
+            ZonesApiResponseSingleId? response = await BuildZone(adapter, zoneId).DeleteAsync(cancellationToken: cancellationToken).NoSync();
             if (response == null)
             {
                 throw new CloudflareApiException("Failed to remove site - no response received", domainName);
@@ -219,17 +291,17 @@ public sealed class CloudflareZonesUtil : ICloudflareZonesUtil
                 throw new CloudflareApiException($"Failed to remove site - API call was not successful. Error: {errorCode} - {errorMessage}", domainName);
             }
 
-            _logger.LogInformation("Successfully removed site {DomainName}", domainName);
+            _logRemoveSucceeded(_logger, domainName, null);
             return true;
         }
         catch (ZonesApiResponseCommonFailure failure)
         {
-            _logger.LogError(failure, "Cloudflare API error removing site {DomainName}", domainName);
+            _logRemoveFailed(_logger, domainName, failure);
             throw new CloudflareApiException($"Failed to remove site {domainName}: {failure.Message}", domainName, failure);
         }
         catch (Exception ex) when (ex is not CloudflareApiException and not OperationCanceledException)
         {
-            _logger.LogError(ex, "Error removing site {DomainName} from Cloudflare", domainName);
+            _logRemoveException(_logger, domainName, ex);
             throw new CloudflareApiException($"Error removing site {domainName} from Cloudflare", domainName, ex);
         }
     }
@@ -249,10 +321,10 @@ public sealed class CloudflareZonesUtil : ICloudflareZonesUtil
             throw new ArgumentException("Domain name cannot be empty", nameof(domainName));
 
         // Validate domain name format
-        if (!Uri.CheckHostName(domainName).Equals(UriHostNameType.Dns))
+        if (Uri.CheckHostName(domainName) != UriHostNameType.Dns)
             throw new ArgumentException("Invalid domain name format", nameof(domainName));
 
-        _logger.LogInformation("Getting zone details for domain {DomainName}", domainName);
+        _logGetCore(_logger, domainName, null);
 
         try
         {
@@ -286,17 +358,17 @@ public sealed class CloudflareZonesUtil : ICloudflareZonesUtil
                 throw new CloudflareZoneNotFoundException(domainName);
             }
 
-            _logger.LogInformation("Successfully retrieved zone details for domain {DomainName} with ID {ZoneId}", domainName, zone.Id);
+            _logGetCoreSucceeded(_logger, domainName, zone.Id, null);
             return zone;
         }
         catch (ZonesApiResponseCommonFailure failure)
         {
-            _logger.LogError(failure, "Cloudflare API error getting zone details for {DomainName}", domainName);
+            _logGetCoreFailed(_logger, domainName, failure);
             throw new CloudflareApiException($"Failed to get zone details for {domainName}: {failure.Message}", domainName, failure);
         }
         catch (Exception ex) when (ex is not CloudflareApiException and not OperationCanceledException)
         {
-            _logger.LogError(ex, "Error getting zone details for domain {DomainName}", domainName);
+            _logGetCoreException(_logger, domainName, ex);
             throw new CloudflareApiException($"Error getting zone details for domain {domainName}", domainName, ex);
         }
     }
@@ -307,14 +379,14 @@ public sealed class CloudflareZonesUtil : ICloudflareZonesUtil
             throw new ArgumentException("Domain name cannot be empty", nameof(domainName));
 
         // Validate domain name format
-        if (!Uri.CheckHostName(domainName).Equals(UriHostNameType.Dns))
+        if (Uri.CheckHostName(domainName) != UriHostNameType.Dns)
             throw new ArgumentException("Invalid domain name format", nameof(domainName));
 
-        _logger.LogInformation("Getting nameservers for domain {DomainName}", domainName);
+        _logGetNameservers(_logger, domainName, null);
 
         try
         {
-            CloudflareOpenApiClient client = await _clientUtil.Get(cancellationToken).NoSync();
+            IRequestAdapter adapter = await _clientUtil.GetRequestAdapter(cancellationToken).NoSync();
 
             string? zoneId = await GetId(domainName, cancellationToken);
             if (string.IsNullOrEmpty(zoneId))
@@ -322,7 +394,7 @@ public sealed class CloudflareZonesUtil : ICloudflareZonesUtil
                 throw new CloudflareApiException($"Zone not found for domain {domainName}", domainName);
             }
 
-            Zones0Get200Response? response = await client.Zones[zoneId].GetAsync(cancellationToken: cancellationToken).NoSync();
+            Zones0Get200Response? response = await BuildZone(adapter, zoneId).GetAsync(cancellationToken: cancellationToken).NoSync();
 
             if (response == null)
             {
@@ -346,21 +418,26 @@ public sealed class CloudflareZonesUtil : ICloudflareZonesUtil
 
             if (_logger.IsEnabled(LogLevel.Information))
             {
-                _logger.LogInformation("Successfully retrieved {Count} nameservers for domain {DomainName}: {Nameservers}",
-                    nameserverList.Count, domainName, string.Join(", ", nameserverList));
+                _logGetNameserversSucceeded(_logger, nameserverList.Count, domainName, string.Join(", ", nameserverList), null);
             }
 
             return nameserverList;
         }
         catch (ZonesApiResponseCommonFailure failure)
         {
-            _logger.LogError(failure, "Cloudflare API error getting nameservers for {DomainName}", domainName);
+            _logGetNameserversFailed(_logger, domainName, failure);
             throw new CloudflareApiException($"Failed to get nameservers for {domainName}: {failure.Message}", domainName, failure);
         }
         catch (Exception ex) when (ex is not CloudflareApiException and not OperationCanceledException)
         {
-            _logger.LogError(ex, "Error getting nameservers for domain {DomainName}", domainName);
+            _logGetNameserversException(_logger, domainName, ex);
             throw new CloudflareApiException($"Error getting nameservers for domain {domainName}", domainName, ex);
         }
+    }
+
+    internal static WithZoneItemRequestBuilder BuildZone(IRequestAdapter adapter, string zoneId)
+    {
+        string baseUrl = adapter.BaseUrl ?? throw new InvalidOperationException("The Cloudflare request adapter has no base URL.");
+        return new WithZoneItemRequestBuilder(new Dictionary<string, object> { ["baseurl"] = baseUrl, ["zoneId"] = zoneId }, adapter);
     }
 }

@@ -47,7 +47,7 @@
 
     <ItemGroup>
         <PackageReference Include="Soenneker.Cloudflare.Utils.Client" Version="11.0.1250" />
-        <PackageReference Include="Soenneker.Utils.Json" Version="11.0.2870" />
+        <PackageReference Include="Soenneker.Utils.Json" Version="11.0.2873" />
     </ItemGroup>
     <ItemGroup>
         <InternalsVisibleTo Include="Soenneker.Cloudflare.Zones.Tests" />
